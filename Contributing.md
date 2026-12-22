@@ -24,10 +24,7 @@ If you know any confidential information related to the GameCube, Wii, or Trifor
 Also, this probably goes without saying, but piracy is strictly forbidden both on GitHub and in all other Dolphin channels.
 
 ## <a name="genai"></a>Generative AI
-
-We accept contributions from humans, not from AI agents. We expect you to understand and take responsibility for code submitted in your name. If a non-trivial part of your contribution is generated using AI, you need to disclose which parts are generated.
-
-Because large language models are trained on massive amounts of data gathered from the internet, we have to assume that they contain leaked Nintendo information. Therefore, you're not allowed to use LLMs to make changes related to the behavior of the emulated console or to use LLMs to obtain information related to the console.
+Upstream does not accept submissions that are written or assisted by AI/LLMs. Isolate all changes to our for and do not contribute to upstream.
 
 ## <a name="code-licensing"></a>Code licensing
 
