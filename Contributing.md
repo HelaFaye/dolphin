@@ -24,7 +24,7 @@ If you know any confidential information related to the GameCube, Wii, or Trifor
 Also, this probably goes without saying, but piracy is strictly forbidden both on GitHub and in all other Dolphin channels.
 
 ## <a name="genai"></a>Generative AI
-Upstream does not accept submissions that are written or assisted by AI/LLMs. Isolate all changes to our for and do not contribute to upstream.
+Upstream does not accept submissions that are written or assisted by AI/LLMs. Isolate all changes to our fork and do not contribute to upstream.
 
 ## <a name="code-licensing"></a>Code licensing
 
