@@ -41,6 +41,8 @@ enum class EXIDeviceType : int
   EthernetBuiltIn,
   ModemTapServer,
   EthernetIPC,
+  // HelaFaye fork only: deterministic AllTheFish SP2 conformance mock (test use)
+  AllTheFishSP2Test,
   None = 0xFF
 };
 
@@ -87,7 +89,7 @@ std::unique_ptr<IEXIDevice> EXIDevice_Create(Core::System& system, EXIDeviceType
 
 template <>
 struct fmt::formatter<ExpansionInterface::EXIDeviceType>
-    : EnumFormatter<ExpansionInterface::EXIDeviceType::EthernetIPC>
+    : EnumFormatter<ExpansionInterface::EXIDeviceType::AllTheFishSP2Test>
 {
   static constexpr array_type names = {
       _trans("Dummy"),
@@ -106,6 +108,7 @@ struct fmt::formatter<ExpansionInterface::EXIDeviceType>
       _trans("Broadband Adapter (HLE)"),
       _trans("Modem Adapter (tapserver)"),
       _trans("Broadband Adapter (IPC)"),
+      _trans("AllTheFish SP2 Test Mock"),
   };
 
   constexpr formatter() : EnumFormatter(names) {}
