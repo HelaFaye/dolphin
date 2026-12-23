@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // A GameCube program that drives EXI channel 2, device 0 through libogc's EXI calls, which use
-// the console's real EXI registers (Dolphin's CEXIChannel MMIO). It talks to the AllTheFish SP2
-// test mock (Source/Core/Core/HW/EXI/EXI_DeviceAllTheFishSP2Test.h has the protocol) and covers:
+// the console's real EXI registers (Dolphin's CEXIChannel MMIO). It speaks protocol v2 (AllTheFish
+// docs/engineering/sp2-p4-bridge-contract.md; the mock's header has the details) and covers:
 // chip select, immediate write/read/read-write of 1-4 bytes, DMA read and write, transfer
-// completion, repeated operations in one select, and readiness found by polling the status
-// byte, never by an interrupt. Every wait is bounded. The verdict goes back to the mock as a
-// report header, which writes it to its trace: that is the machine-readable result.
+// completion, several operations under one select (the status, then the payload by DMA or by
+// immediates), readiness found by polling the status byte and never by an interrupt, a declined
+// ready payload, a short session and the sequence number of every session. Every wait is
+// bounded. The verdict goes back as a report header, which the mock writes to its trace: that
+// is the machine-readable result.
 
 #include <gccore.h>
 #include <ogc/exi.h>
@@ -45,6 +47,11 @@ static u32 checks, fails, first_fail_line;
 
 static u8 dma_buf[1024] ATTRIBUTE_ALIGN(32);
 
+// Sessions this guest has started; the device's seq must count every one of them
+static u32 sessions;
+static int seq_known;
+static u8 seq_base;
+
 static u8 pattern(u32 lba, u32 i)
 {
 #ifdef ATF_NEGATIVE_TEST
@@ -61,14 +68,24 @@ static void imm(void* buf, u32 len, u32 mode)
   EXI_Sync(CH);  // polls the transfer-start bit until the transfer completes
 }
 
-// One header session: the 8-byte header split into immediate transfers of the given sizes,
-// in the given mode. status receives what came back (read and read-write modes).
-static void header(u8 op, u8 count, u32 lba, u16 pad, const u8* sizes, u32 mode, u8* status)
+static void select_dev(void)
+{
+  EXI_Select(CH, DEV, FREQ);
+  sessions++;
+}
+
+static void deselect_dev(void)
+{
+  EXI_Deselect(CH);
+}
+
+// The 8-byte exchange that opens every session (CS already low): the header split into
+// immediates of the given sizes, in the given mode; status gets what came back.
+static void exchange(u8 op, u8 count, u32 lba, u16 pad, const u8* sizes, u32 mode, u8* status)
 {
   u8 h[8] = {op, count, (u8)(lba >> 24), (u8)(lba >> 16), (u8)(lba >> 8), (u8)lba,
              (u8)(pad >> 8), (u8)pad};
   u32 pos = 0;
-  EXI_Select(CH, DEV, FREQ);
   for (const u8* s = sizes; *s && pos < 8; s++)
   {
     u8 chunk[4];
@@ -78,30 +95,36 @@ static void header(u8 op, u8 count, u32 lba, u16 pad, const u8* sizes, u32 mode,
       memcpy(status + pos, chunk, *s);
     pos += *s;
   }
-  EXI_Deselect(CH);
+}
+
+// A device status: A7 F1 and the seq this session should have (every session counts)
+static int answered(const u8* st)
+{
+  return st[0] == 0xA7 && st[1] == 0xF1;
+}
+
+static void check_seq(const u8* st)
+{
+  u8 want = (u8)(seq_base + sessions - 1);
+  if (!seq_known)
+  {
+    seq_base = (u8)(st[2] - (sessions - 1));
+    seq_known = 1;
+    return;
+  }
+  CHECK(st[2] == want);
 }
 
 static const u8 S44[] = {4, 4, 0};
 
-static void poll(u8* status)
+// One status-only session
+static void session(u8 op, u8 count, u32 lba, u16 pad, const u8* sizes, u32 mode, u8* status)
 {
-  header(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, status);
-}
-
-// Poll until the status byte says ready; returns the polls it took, or 0 on timeout.
-static u32 wait_ready(void)
-{
-  u64 start = gettime();
-  u8 st[8];
-  for (u32 n = 1; n <= MAX_POLLS; n++)
-  {
-    poll(st);
-    if (st[3] == STATE_READY)
-      return n;
-    if (diff_msec(start, gettime()) > POLL_TIMEOUT_MS)
-      break;
-  }
-  return 0;
+  select_dev();
+  exchange(op, count, lba, pad, sizes, mode, status);
+  deselect_dev();
+  if (status && mode != EXI_WRITE && answered(status))
+    check_seq(status);
 }
 
 static int check_pattern(const u8* buf, u32 lba, u32 n)
@@ -112,113 +135,153 @@ static int check_pattern(const u8* buf, u32 lba, u32 n)
   return 1;
 }
 
-// A read request, polling, then the payload by DMA in dma_chunk-byte transfers.
-static void read_by_dma(u32 lba, u8 count, u32 dma_chunk)
+enum
+{
+  BY_DMA,
+  BY_IMM
+};
+
+// A read: the request, polls until the status says ready, then the payload in that same
+// select, by DMA in chunk-byte transfers or by 4-byte immediates. With decline set, the first
+// ready payload is declined (deselect after the status) and taken on the next poll.
+static void read_v2(u32 lba, u8 count, int how, u32 chunk, int decline)
 {
   u8 st[8];
-  header(OP_READ, count, lba, 0, S44, EXI_READWRITE, st);
-  CHECK(st[3] == STATE_IDLE);
-  CHECK(wait_ready() == READY_AFTER_POLLS + 1);
-  u32 n = count * 512;
-  memset(dma_buf, 0xEE, sizeof(dma_buf));
-  DCFlushRange(dma_buf, sizeof(dma_buf));
-  EXI_Select(CH, DEV, FREQ);
-  for (u32 off = 0; off < n; off += dma_chunk)
+  const u32 n = count * 512;
+  session(OP_READ, count, lba, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st) && st[3] == STATE_IDLE);
+
+  u32 preparing = 0, declined = 0, taken = 0;
+  u64 start = gettime();
+  for (u32 tries = 0; tries < MAX_POLLS && !taken; tries++)
   {
-    DCInvalidateRange(dma_buf + off, dma_chunk);
-    EXI_Dma(CH, dma_buf + off, dma_chunk, EXI_READ, NULL);
-    EXI_Sync(CH);
+    if (diff_msec(start, gettime()) > POLL_TIMEOUT_MS)
+      break;
+    select_dev();
+    exchange(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+    if (!answered(st))
+    {
+      deselect_dev();  // no device answer (between transactions): try again
+      continue;
+    }
+    check_seq(st);
+    if (st[3] != STATE_READY)
+    {
+      deselect_dev();
+      CHECK(st[3] == STATE_PREPARING);
+      preparing++;
+      continue;
+    }
+    if (decline && !declined)
+    {
+      deselect_dev();  // the device must carry the payload again next time
+      declined = 1;
+      continue;
+    }
+    if (how == BY_DMA)
+    {
+      memset(dma_buf, 0xEE, sizeof(dma_buf));
+      DCFlushRange(dma_buf, sizeof(dma_buf));
+      for (u32 off = 0; off < n; off += chunk)
+      {
+        DCInvalidateRange(dma_buf + off, chunk);
+        EXI_Dma(CH, dma_buf + off, chunk, EXI_READ, NULL);
+        EXI_Sync(CH);
+      }
+      deselect_dev();
+      DCInvalidateRange(dma_buf, n);
+      CHECK(check_pattern(dma_buf, lba, n));
+    }
+    else
+    {
+      u32 ok = 1;
+      for (u32 i = 0; i < n; i += 4)
+      {
+        u8 w[4];
+        imm(w, 4, EXI_READ);
+        for (u32 k = 0; k < 4; k++)
+          if (w[k] != pattern(lba, i + k))
+            ok = 0;
+      }
+      deselect_dev();
+      CHECK(ok);
+    }
+    taken = 1;
   }
-  EXI_Deselect(CH);
-  DCInvalidateRange(dma_buf, n);
-  CHECK(check_pattern(dma_buf, lba, n));
-  poll(st);
-  CHECK(st[3] == STATE_IDLE);
+  CHECK(taken);
+  CHECK(preparing == READY_AFTER_POLLS);
+  CHECK(declined == (decline ? 1u : 0u));
+  session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st) && st[3] == STATE_IDLE);
 }
 
-static u8 write_payload(u32 lba, int corrupt)
+// A write (mock only): the request, then one select with the status and the payload by DMA
+static u8 write_v2(u32 lba, int corrupt)
 {
   u8 st[8];
-  header(OP_WRITE, 1, lba, 0, S44, EXI_READWRITE, st);
+  session(OP_WRITE, 1, lba, 0, S44, EXI_READWRITE, st);
   for (u32 i = 0; i < 512; i++)
     dma_buf[i] = pattern(lba, i);
   if (corrupt)
     dma_buf[100] ^= 0x5A;
   DCFlushRange(dma_buf, 512);
-  EXI_Select(CH, DEV, FREQ);
+  select_dev();
+  exchange(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+  check_seq(st);
   EXI_Dma(CH, dma_buf, 512, EXI_WRITE, NULL);
   EXI_Sync(CH);
-  EXI_Deselect(CH);
-  poll(st);
+  deselect_dev();
+  session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
   return st[4];
 }
 
 int main(void)
 {
-  u8 st[8], st2[8];
+  u8 st[8];
 
   CHECK(EXI_Lock(CH, DEV, NULL) == 1);
 
-  // Status through a plain 4 + 4 read-write header
-  poll(st);
-  CHECK(st[0] == 0xA7 && st[1] == 0xF1);
+  // The status through a plain 4 + 4 read-write exchange
+  session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st));
   CHECK(st[3] == STATE_IDLE && st[4] == 0);
-  u8 seq = st[2];
 
-  // Every immediate size, 1 to 4 bytes, in read-write mode: the status still lines up
+  // Every immediate size, 1 to 4 bytes, in each mode: the status still lines up
   static const u8 S1214[] = {1, 2, 1, 4, 0}, S332[] = {3, 3, 2, 0}, S2222[] = {2, 2, 2, 2, 0};
-  header(OP_POLL, 0, 0, 0, S1214, EXI_READWRITE, st);
-  CHECK(st[0] == 0xA7 && st[1] == 0xF1 && st[2] == (u8)(seq + 1));
-  header(OP_POLL, 0, 0, 0, S332, EXI_READWRITE, st);
-  CHECK(st[0] == 0xA7 && st[1] == 0xF1 && st[2] == (u8)(seq + 2));
-  header(OP_POLL, 0, 0, 0, S2222, EXI_READWRITE, st);
-  CHECK(st[0] == 0xA7 && st[1] == 0xF1 && st[2] == (u8)(seq + 3));
+  session(OP_POLL, 0, 0, 0, S1214, EXI_READWRITE, st);
+  CHECK(answered(st));
+  session(OP_POLL, 0, 0, 0, S332, EXI_READWRITE, st);
+  CHECK(answered(st));
+  session(OP_POLL, 0, 0, 0, S2222, EXI_READWRITE, st);
+  CHECK(answered(st));
+  session(OP_POLL, 0, 0, 0, S1214, EXI_WRITE, NULL);
+  session(OP_POLL, 0, 0, 0, S1214, EXI_READ, st);  // reading sends zeros: a poll
+  CHECK(answered(st));
 
-  // Write-only and read-only immediate sessions
-  header(OP_POLL, 0, 0, 0, S1214, EXI_WRITE, NULL);
-  header(OP_POLL, 0, 0, 0, S1214, EXI_READ, st);  // reading sends zeros: a poll
-  CHECK(st[0] == 0xA7 && st[1] == 0xF1 && st[2] == (u8)(seq + 5));
+  // Reads: one 512-byte DMA; four 256-byte DMAs; 4-byte immediates; a declined payload
+  read_v2(1851, 1, BY_DMA, 512, 0);
+  read_v2(7, 2, BY_DMA, 256, 0);
+  read_v2(42, 1, BY_IMM, 0, 0);
+  read_v2(77, 2, BY_DMA, 512, 1);
 
-  // A read request, ready by polling, payload by one 512-byte DMA
-  read_by_dma(1851, 1, 512);
-  // Two sectors, four 256-byte DMAs in one select (repeated operations)
-  read_by_dma(7, 2, 256);
+  // Writes: the mock checks the payload
+  CHECK(write_v2(99, 0) == 1);
+  CHECK(write_v2(100, 1) == 2);
 
-  // A payload by immediate reads, 4 bytes at a time
-  header(OP_READ, 1, 42, 0, S44, EXI_READWRITE, st);
-  CHECK(wait_ready() == READY_AFTER_POLLS + 1);
+  // A short session is ignored, but still counted (check_seq on the next status)
   {
-    u32 ok = 1;
-    EXI_Select(CH, DEV, FREQ);
-    for (u32 i = 0; i < 512; i += 4)
-    {
-      u8 w[4];
-      imm(w, 4, EXI_READ);
-      for (u32 k = 0; k < 4; k++)
-        if (w[k] != pattern(42, i + k))
-          ok = 0;
-    }
-    EXI_Deselect(CH);
-    CHECK(ok);
+    static const u8 S4[] = {4, 0};
+    session(OP_READ, 1, 5, 0, S4, EXI_READWRITE, NULL);
+    session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+    CHECK(answered(st) && st[3] == STATE_IDLE);
   }
-
-  // DMA writes: the mock checks the payload
-  CHECK(write_payload(99, 0) == 1);
-  CHECK(write_payload(100, 1) == 2);
-
-  // A short header is ignored, but still counted
-  poll(st);
-  static const u8 S4[] = {4, 0};
-  header(OP_READ, 1, 5, 0, S4, EXI_READWRITE, NULL);
-  poll(st2);
-  CHECK(st2[2] == (u8)(st[2] + 2) && st2[3] == STATE_IDLE);
 
   // Repeated transactions
   for (u32 k = 0; k < 8; k++)
-    read_by_dma(1000 + k * 13, 1 + (k & 1), 512);
+    read_v2(1000 + k * 13, 1 + (k & 1), BY_DMA, 512, k == 5);
 
   // The verdict, as a report header: count 0 = pass, LBA = checks, pad = first failing line
-  header(OP_REPORT, fails ? 1 : 0, checks, (u16)first_fail_line, S44, EXI_READWRITE, NULL);
+  session(OP_REPORT, fails ? 1 : 0, checks, (u16)first_fail_line, S44, EXI_READWRITE, NULL);
   EXI_Unlock(CH);
 
   for (;;)

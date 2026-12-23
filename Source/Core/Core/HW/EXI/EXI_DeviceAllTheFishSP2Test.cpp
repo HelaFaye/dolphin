@@ -77,20 +77,20 @@ void CEXIAllTheFishSP2Test::BeginSession()
 {
   m_position = 0;
   m_ops.clear();
-  if (m_state == STATE_READY && m_ready_reported)
+  m_header_in.assign(kHeaderLength, 0);
+  m_header_out = {0xA7, 0xF1, m_seq, m_state, m_write_result, 0, 0, 0};
+  if (m_state == STATE_READY)
   {
-    m_session = Session::ReadPayload;
+    m_session = Session::ReadyRead;
   }
   else if (m_write_armed)
   {
-    m_session = Session::WritePayload;
+    m_session = Session::WriteIn;
     m_write_ok = true;
   }
   else
   {
-    m_session = Session::Header;
-    m_header_in.assign(kHeaderLength, 0);
-    m_header_out = {0xA7, 0xF1, m_seq, m_state, m_write_result, 0, 0, 0};
+    m_session = Session::Status;
   }
 }
 
@@ -98,22 +98,43 @@ void CEXIAllTheFishSP2Test::EndSession()
 {
   const u32 index = m_session_index++;
   const u32 bytes = m_position;
-  std::string extra;
+  const u32 payload = m_count * kSectorBytes;
+  const u8 op = m_header_in[0];
+  const u32 count = m_header_in[1];
+  const u32 lba = (u32(m_header_in[2]) << 24) | (u32(m_header_in[3]) << 16) |
+                  (u32(m_header_in[4]) << 8) | m_header_in[5];
+  std::string extra = fmt::format(
+      ",\"op\":{},\"count\":{},\"lba\":{},\"status\":\"{:02x}{:02x}{:02x}{:02x}{:02x}\"", op, count,
+      lba, m_header_out[0], m_header_out[1], m_header_out[2], m_header_out[3], m_header_out[4]);
+  m_seq++;
   switch (m_session)
   {
-  case Session::Header:
-  {
-    const u8 op = m_header_in[0];
-    const u32 count = m_header_in[1];
-    const u32 lba = (u32(m_header_in[2]) << 24) | (u32(m_header_in[3]) << 16) |
-                    (u32(m_header_in[4]) << 8) | m_header_in[5];
-    extra = fmt::format(",\"kind\":\"header\",\"op\":{},\"count\":{},\"lba\":{},\"status\":\"{:02x}"
-                        "{:02x}{:02x}{:02x}{:02x}\"",
-                        op, count, lba, m_header_out[0], m_header_out[1], m_header_out[2],
-                        m_header_out[3], m_header_out[4]);
-    m_seq++;
-    if (m_header_out[3] == STATE_READY)
-      m_ready_reported = true;
+  case Session::ReadyRead:
+    extra = ",\"kind\":\"ready\"" + extra +
+            fmt::format(",\"payload_lba\":{},\"payload_bytes\":{}", m_lba, payload);
+    if (bytes >= kHeaderLength + payload)
+    {
+      extra += ",\"taken\":true";
+      m_state = STATE_IDLE;
+    }
+    else if (bytes == kHeaderLength)
+    {
+      extra += ",\"declined\":true";  // carried again in the next session
+    }
+    else
+    {
+      extra += ",\"taken\":false";
+    }
+    break;
+  case Session::WriteIn:
+    extra = ",\"kind\":\"write\"" + extra +
+            fmt::format(",\"payload_lba\":{},\"payload_bytes\":{}", m_lba, payload);
+    m_write_result = (m_write_ok && bytes == kHeaderLength + payload) ? 1 : 2;
+    m_write_armed = false;
+    extra += fmt::format(",\"matched\":{}", m_write_result == 1 ? "true" : "false");
+    break;
+  case Session::Status:
+    extra = ",\"kind\":\"status\"" + extra;
     if (bytes != kHeaderLength)
     {
       extra += ",\"ignored\":\"length\"";
@@ -155,27 +176,6 @@ void CEXIAllTheFishSP2Test::EndSession()
     }
     break;
   }
-  case Session::ReadPayload:
-    extra = fmt::format(",\"kind\":\"read_payload\",\"lba\":{},\"expected\":{}", m_lba,
-                        m_count * kSectorBytes);
-    if (bytes >= m_count * kSectorBytes)
-    {
-      m_state = STATE_IDLE;
-      m_ready_reported = false;
-    }
-    else
-    {
-      extra += ",\"short\":true";  // the payload stays ready for another try
-    }
-    break;
-  case Session::WritePayload:
-    extra = fmt::format(",\"kind\":\"write_payload\",\"lba\":{},\"expected\":{}", m_lba,
-                        m_count * kSectorBytes);
-    m_write_result = (m_write_ok && bytes == m_count * kSectorBytes) ? 1 : 2;
-    m_write_armed = false;
-    extra += fmt::format(",\"matched\":{}", m_write_result == 1 ? "true" : "false");
-    break;
-  }
   Trace(fmt::format("{{\"event\":\"session\",\"index\":{},\"bytes\":{},\"ops\":[{}]{}}}", index,
                     bytes, m_ops, extra));
 }
@@ -183,25 +183,25 @@ void CEXIAllTheFishSP2Test::EndSession()
 void CEXIAllTheFishSP2Test::TransferByte(u8& byte)
 {
   const u32 i = m_position++;
+  if (i < kHeaderLength)
+  {
+    m_header_in[i] = byte;
+    byte = m_header_out[i];
+    return;
+  }
+  const u32 k = i - kHeaderLength;
+  const u32 payload = m_count * kSectorBytes;
   switch (m_session)
   {
-  case Session::Header:
-    if (i < kHeaderLength)
-    {
-      m_header_in[i] = byte;
-      byte = m_header_out[i];
-    }
-    else
-    {
-      byte = 0;
-    }
+  case Session::ReadyRead:
+    byte = k < payload ? PatternByte(m_lba, k) : 0;
     break;
-  case Session::ReadPayload:
-    byte = i < m_count * kSectorBytes ? PatternByte(m_lba, i) : 0;
-    break;
-  case Session::WritePayload:
-    if (i >= m_count * kSectorBytes || byte != PatternByte(m_lba, i))
+  case Session::WriteIn:
+    if (k >= payload || byte != PatternByte(m_lba, k))
       m_write_ok = false;
+    byte = 0;
+    break;
+  case Session::Status:
     byte = 0;
     break;
   }
@@ -255,7 +255,6 @@ void CEXIAllTheFishSP2Test::DoState(PointerWrap& p)
   p.Do(m_state);
   p.Do(m_write_result);
   p.Do(m_polls);
-  p.Do(m_ready_reported);
   p.Do(m_count);
   p.Do(m_lba);
   p.Do(m_write_armed);

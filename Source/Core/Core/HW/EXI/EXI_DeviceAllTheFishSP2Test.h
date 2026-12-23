@@ -6,23 +6,26 @@
 // docs/engineering/TEST_IMPLEMENTATION_CHECKLIST.md, P3). It is not an emulation of the
 // AllTheFish hardware and is not meant for upstream Dolphin.
 //
-// Protocol (CS-framed sessions; every byte is a full-duplex exchange):
-//   Header session, 8 bytes in: op, count, LBA (big-endian u32), 2 pad bytes.
-//     Bytes out at the same time: A7 F1 seq state wr 00 00 00.
-//       seq   counts header sessions (mod 256), as the qemu_esp32 exi-slave fixture does.
-//       state 0 idle, 1 preparing, 2 payload ready.
-//       wr    result of the last write payload: 0 none, 1 matched, 2 differed.
-//     op 0x00 poll: nothing else; a preparing payload becomes ready after kReadyAfterPolls polls.
-//     The payload session starts only after a header session has reported state 2, so a host
-//     always sees "ready" before it clocks the payload.
-//     op 0x10 read: count (1-2) x 512 bytes; state 1, then 2.
-//     op 0x20 write: count (1-2) x 512 bytes; the next session's input is checked.
-//     op 0xE0 report: the guest's verdict, count = 0 pass / 1 fail, LBA = checks run, the two
-//       pad bytes = the guest source line of its first failed check (0 if none).
-//   Payload session (after a read is ready, or after a write header): count x 512 bytes.
-//     Read and write payloads use the exi-slave pattern: byte i is (LBA x 31 + i x 7) & 0xFF.
-//   Unlike the exi-slave fixture, readiness is reported in the status byte, so a host can
-//   poll it: Dolphin drives channel 2's EXI interrupt from SP1 (channel 0, device 2).
+// Protocol v2 (AllTheFish docs/engineering/sp2-p4-bridge-contract.md section 4, as qemu_esp32
+// firmware/exi-slave speaks it). Every CS-framed session starts with an 8-byte full-duplex
+// exchange: the host sends a header (op, count, LBA big-endian, 2 pad bytes) while the device
+// sends its status: A7 F1 seq state wr 00 00 00.
+//   seq   counts sessions (mod 256), as the exi-slave firmware does.
+//   state 0 idle, 1 preparing, 2 payload ready.
+//   wr    result of the last write payload (mock only): 0 none, 1 matched, 2 differed.
+// Headers, in a session whose state is not ready:
+//   op 0x00 poll: a preparing payload becomes ready after kReadyAfterPolls polls.
+//   op 0x10 read: count (1-2) x 512 bytes; state 1, then 2.
+//   op 0x20 write (mock only): the next session's bytes after its 8 status bytes are a
+//     count x 512 payload, checked against the pattern; the result shows in wr.
+//   op 0xE0 report (mock only): the guest's verdict, count = 0 pass / 1 fail, LBA = checks
+//     run, the two pad bytes = the guest source line of its first failed check (0 if none).
+// A session whose status says ready carries the payload right after the 8 status bytes: the
+// host keeps CS asserted and clocks it in the same session. A host that deselects after 8
+// bytes has declined it, and the next session carries it again. Its header is not acted on.
+// Payloads use the exi-slave pattern: byte i is (LBA x 31 + i x 7) & 0xFF. A session shorter
+// than 8 bytes is counted but ignored. Readiness is in the status byte, so a host can poll:
+// Dolphin drives channel 2's EXI interrupt from SP1 (channel 0, device 2).
 //
 // Every session, operation and report is appended as one JSON object per line to the file
 // named by ATF_SP2_TRACE, or to AllTheFishSP2Test.jsonl in Dolphin's dump directory.
@@ -80,9 +83,9 @@ public:
 private:
   enum class Session : u8
   {
-    Header,
-    ReadPayload,
-    WritePayload,
+    Status,     // the 8 status bytes only
+    ReadyRead,  // status (ready), then the read payload out
+    WriteIn,    // status, then a write payload in
   };
 
   void TransferByte(u8& byte) override;
@@ -93,13 +96,12 @@ private:
 
   // STATE_TO_SAVE
   bool m_selected = false;
-  Session m_session = Session::Header;
+  Session m_session = Session::Status;
   u32 m_position = 0;
   u8 m_seq = 0;
   u8 m_state = STATE_IDLE;
   u8 m_write_result = 0;
   u32 m_polls = 0;
-  bool m_ready_reported = false;
   u32 m_count = 0;
   u32 m_lba = 0;
   bool m_write_armed = false;

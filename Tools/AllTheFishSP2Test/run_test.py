@@ -43,37 +43,43 @@ def read_trace(path):
 
 
 def coverage(events):
-    """What the trace shows was exercised."""
+    """What the trace shows was exercised (protocol v2 session kinds: status, ready, write)."""
+    sessions = [e for e in events if e.get("event") == "session"]
     ops = set()
-    for e in events:
-        if e.get("event") == "session":
-            ops.update(e.get("ops", []))
-    headers = [e for e in events if e.get("event") == "session" and e.get("kind") == "header"]
+    for e in sessions:
+        ops.update(e.get("ops", []))
+    status = [e for e in sessions if e.get("kind") == "status"]
+    ready = [e for e in sessions if e.get("kind") == "ready"]
+    taken = [e for e in ready if e.get("taken")]
     return {
-        "sessions": sum(1 for e in events if e.get("event") == "session"),
+        "sessions": len(sessions),
         "ops": sorted(ops),
         "imm_rw_sizes": sorted({int(o.split(":")[1]) for o in ops if o.startswith("imm_rw:")}),
-        "polls": sum(1 for e in headers if e.get("op") == 0 and "ignored" not in e),
-        "read_payloads": sum(1 for e in events if e.get("kind") == "read_payload"),
-        "write_payloads": [e.get("matched") for e in events if e.get("kind") == "write_payload"],
-        "short_headers": sum(1 for e in headers if e.get("ignored") == "length"),
+        "polls": sum(1 for e in status if e.get("op") == 0 and "ignored" not in e),
+        "payloads_taken": len(taken),
+        "payloads_in_status_select": sum(1 for e in taken if e["bytes"] == 8 + e["payload_bytes"]),
+        "payloads_declined": sum(1 for e in ready if e.get("declined")),
+        "write_payloads": [e.get("matched") for e in sessions if e.get("kind") == "write"],
+        "short_sessions": sum(1 for e in status if e.get("ignored") == "length"),
     }
 
 
 def required(cov):
-    """(description, ok) for everything P3 asks the run to show."""
+    """(description, ok) for everything P3 asks the run to show, under protocol v2."""
     ops = set(cov["ops"])
     return [
         ("immediate read-write of 1, 2, 3 and 4 bytes", cov["imm_rw_sizes"] == [1, 2, 3, 4]),
-        ("immediate write of 1, 2 and 4 bytes",
-         {"imm_w:1", "imm_w:2", "imm_w:4"} <= ops),
+        ("immediate write of 1, 2 and 4 bytes", {"imm_w:1", "imm_w:2", "imm_w:4"} <= ops),
         ("immediate read of 1, 2 and 4 bytes", {"imm_r:1", "imm_r:2", "imm_r:4"} <= ops),
         ("DMA read", any(o.startswith("dma_r:") for o in ops)),
         ("DMA write", any(o.startswith("dma_w:") for o in ops)),
         ("readiness by polling", cov["polls"] >= 4),
-        ("repeated reads", cov["read_payloads"] >= 10),
+        ("repeated reads", cov["payloads_taken"] >= 10),
+        ("every payload in the same select as its ready status",
+         cov["payloads_taken"] > 0 and cov["payloads_in_status_select"] == cov["payloads_taken"]),
+        ("ready payloads declined and carried again", cov["payloads_declined"] == 2),
         ("a matching and a differing write", cov["write_payloads"] == [True, False]),
-        ("a short header ignored", cov["short_headers"] == 1),
+        ("a short session ignored", cov["short_sessions"] == 1),
     ]
 
 
