@@ -200,10 +200,13 @@ polling for the reset hook had exposed a crash on such a line.
 
 **Local results:**
 - P3: PASS, 271 checks.
-- P4: 19 of 20 runs passed every guest check, and the other's guest also passed. 2 of the 20
-  failed a cross-check: in each, one of the firmware's console lines was missing. A diagnostic
-  build that counts failed `printf`s showed one `printf` failing (`EIO`) exactly where a line
-  went missing.
+- P4, 21 runs in all:
+  - 18 passed, guest and cross-checks;
+  - 1 crashed on the trace-reader bug above, since fixed;
+  - 2 had one firmware console line missing, failing a cross-check. The first of these was
+    also the run whose guest required silence after the reset, an expectation since dropped.
+  - A diagnostic build counted failed `printf`s: in the second, one `printf` failed (`EIO`),
+    exactly where the line went missing.
 
 **The cause:** ESP-IDF's USB-Serial-JTAG console drops all output while its connection
 monitor thinks no host is attached. The monitor decides that when at least 4 FreeRTOS ticks
