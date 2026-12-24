@@ -9,7 +9,10 @@
 // immediates), readiness found by polling the status byte and never by an interrupt, a declined
 // ready payload, a short session and the sequence number of every session. Every wait is
 // bounded. The verdict goes back as a report header, which the mock writes to its trace: that
-// is the machine-readable result.
+// is the machine-readable result. Built with -DATF_P4 (sp2test-p4.dol) it runs against the real
+// ESP-IDF firmware in QEMU through the AllTheFish QEMU bridge: requests are retried while the
+// slave is between transactions, seq is checked as the firmware counts it, and the mock-only
+// write and short-session tests are left out.
 
 #include <gccore.h>
 #include <ogc/exi.h>
@@ -28,8 +31,17 @@
 #define STATE_PREPARING 1
 #define STATE_READY 2
 #define READY_AFTER_POLLS 3
+#ifdef ATF_P4
+// The firmware in QEMU needs host time to re-arm between transactions (Dolphin and QEMU share
+// no clock), so a session it misses is retried after a pause, within wider bounds
+#define MAX_POLLS 4000
+#define POLL_TIMEOUT_MS 2000
+#define RETRY_PAUSE_US 100
+#else
 #define MAX_POLLS 64
 #define POLL_TIMEOUT_MS 100
+#define RETRY_PAUSE_US 0
+#endif
 
 static u32 checks, fails, first_fail_line;
 
@@ -47,10 +59,15 @@ static u32 checks, fails, first_fail_line;
 
 static u8 dma_buf[1024] ATTRIBUTE_ALIGN(32);
 
-// Sessions this guest has started; the device's seq must count every one of them
-static u32 sessions;
+// Sessions this guest has started, and the device's seq at the last answered status. The mock
+// is always armed and counts every session, so seq must advance by exactly the sessions since.
+// The firmware (ATF_P4, through the QEMU bridge) counts only sessions that found its slave
+// armed, so there seq must advance by at least 1 and at most the sessions since.
+static u32 sessions, sessions_at_last;
 static int seq_known;
-static u8 seq_base;
+static u8 seq_last;
+
+#define MAX_TRIES MAX_POLLS
 
 static u8 pattern(u32 lba, u32 i)
 {
@@ -105,14 +122,19 @@ static int answered(const u8* st)
 
 static void check_seq(const u8* st)
 {
-  u8 want = (u8)(seq_base + sessions - 1);
-  if (!seq_known)
+  const u32 since = sessions - sessions_at_last;
+  if (seq_known)
   {
-    seq_base = (u8)(st[2] - (sessions - 1));
-    seq_known = 1;
-    return;
+    const u8 delta = (u8)(st[2] - seq_last);
+#ifdef ATF_P4
+    CHECK(delta >= 1 && delta <= since);
+#else
+    CHECK(delta == since);
+#endif
   }
-  CHECK(st[2] == want);
+  seq_known = 1;
+  seq_last = st[2];
+  sessions_at_last = sessions;
 }
 
 static const u8 S44[] = {4, 4, 0};
@@ -125,6 +147,22 @@ static void session(u8 op, u8 count, u32 lba, u16 pad, const u8* sizes, u32 mode
   deselect_dev();
   if (status && mode != EXI_WRITE && answered(status))
     check_seq(status);
+}
+
+// A status session that must reach the device: repeated while it does not answer (a slave
+// between transactions reads 0xFF), within MAX_TRIES and POLL_TIMEOUT_MS
+static void session_answered(u8 op, u8 count, u32 lba, u16 pad, const u8* sizes, u32 mode,
+                             u8* status)
+{
+  u64 start = gettime();
+  for (u32 t = 0; t < MAX_TRIES; t++)
+  {
+    session(op, count, lba, pad, sizes, mode, status);
+    if (answered(status) || diff_msec(start, gettime()) > POLL_TIMEOUT_MS)
+      return;
+    if (RETRY_PAUSE_US)
+      udelay(RETRY_PAUSE_US);
+  }
 }
 
 static int check_pattern(const u8* buf, u32 lba, u32 n)
@@ -148,7 +186,7 @@ static void read_v2(u32 lba, u8 count, int how, u32 chunk, int decline)
 {
   u8 st[8];
   const u32 n = count * 512;
-  session(OP_READ, count, lba, 0, S44, EXI_READWRITE, st);
+  session_answered(OP_READ, count, lba, 0, S44, EXI_READWRITE, st);
   CHECK(answered(st) && st[3] == STATE_IDLE);
 
   u32 preparing = 0, declined = 0, taken = 0;
@@ -162,6 +200,8 @@ static void read_v2(u32 lba, u8 count, int how, u32 chunk, int decline)
     if (!answered(st))
     {
       deselect_dev();  // no device answer (between transactions): try again
+      if (RETRY_PAUSE_US)
+        udelay(RETRY_PAUSE_US);
       continue;
     }
     check_seq(st);
@@ -211,10 +251,11 @@ static void read_v2(u32 lba, u8 count, int how, u32 chunk, int decline)
   CHECK(taken);
   CHECK(preparing == READY_AFTER_POLLS);
   CHECK(declined == (decline ? 1u : 0u));
-  session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+  session_answered(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
   CHECK(answered(st) && st[3] == STATE_IDLE);
 }
 
+#ifndef ATF_P4
 // A write (mock only): the request, then one select with the status and the payload by DMA
 static u8 write_v2(u32 lba, int corrupt)
 {
@@ -234,6 +275,7 @@ static u8 write_v2(u32 lba, int corrupt)
   session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
   return st[4];
 }
+#endif
 
 int main(void)
 {
@@ -242,20 +284,20 @@ int main(void)
   CHECK(EXI_Lock(CH, DEV, NULL) == 1);
 
   // The status through a plain 4 + 4 read-write exchange
-  session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+  session_answered(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
   CHECK(answered(st));
   CHECK(st[3] == STATE_IDLE && st[4] == 0);
 
   // Every immediate size, 1 to 4 bytes, in each mode: the status still lines up
   static const u8 S1214[] = {1, 2, 1, 4, 0}, S332[] = {3, 3, 2, 0}, S2222[] = {2, 2, 2, 2, 0};
-  session(OP_POLL, 0, 0, 0, S1214, EXI_READWRITE, st);
+  session_answered(OP_POLL, 0, 0, 0, S1214, EXI_READWRITE, st);
   CHECK(answered(st));
-  session(OP_POLL, 0, 0, 0, S332, EXI_READWRITE, st);
+  session_answered(OP_POLL, 0, 0, 0, S332, EXI_READWRITE, st);
   CHECK(answered(st));
-  session(OP_POLL, 0, 0, 0, S2222, EXI_READWRITE, st);
+  session_answered(OP_POLL, 0, 0, 0, S2222, EXI_READWRITE, st);
   CHECK(answered(st));
   session(OP_POLL, 0, 0, 0, S1214, EXI_WRITE, NULL);
-  session(OP_POLL, 0, 0, 0, S1214, EXI_READ, st);  // reading sends zeros: a poll
+  session_answered(OP_POLL, 0, 0, 0, S1214, EXI_READ, st);  // reading sends zeros: a poll
   CHECK(answered(st));
 
   // Reads: one 512-byte DMA; four 256-byte DMAs; 4-byte immediates; a declined payload
@@ -264,10 +306,13 @@ int main(void)
   read_v2(42, 1, BY_IMM, 0, 0);
   read_v2(77, 2, BY_DMA, 512, 1);
 
-  // Writes: the mock checks the payload
+#ifndef ATF_P4
+  // Writes (mock only): the mock checks the payload
   CHECK(write_v2(99, 0) == 1);
   CHECK(write_v2(100, 1) == 2);
+#endif
 
+#ifndef ATF_P4
   // A short session is ignored, but still counted (check_seq on the next status)
   {
     static const u8 S4[] = {4, 0};
@@ -276,11 +321,14 @@ int main(void)
     CHECK(answered(st) && st[3] == STATE_IDLE);
   }
 
+#endif
+
   // Repeated transactions
   for (u32 k = 0; k < 8; k++)
     read_v2(1000 + k * 13, 1 + (k & 1), BY_DMA, 512, k == 5);
 
   // The verdict, as a report header: count 0 = pass, LBA = checks, pad = first failing line
+  // (ATF_P4: the firmware ignores it; the QEMU bridge records it as the verdict)
   session(OP_REPORT, fails ? 1 : 0, checks, (u16)first_fail_line, S44, EXI_READWRITE, NULL);
   EXI_Unlock(CH);
 

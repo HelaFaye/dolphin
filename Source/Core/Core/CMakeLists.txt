@@ -202,6 +202,8 @@ add_library(core
   HW/EXI/EXI_DeviceAD16.h
   HW/EXI/EXI_DeviceAGP.cpp
   HW/EXI/EXI_DeviceAGP.h
+  HW/EXI/EXI_DeviceAllTheFishQemuBridge.cpp
+  HW/EXI/EXI_DeviceAllTheFishQemuBridge.h
   HW/EXI/EXI_DeviceAllTheFishSP2Test.cpp
   HW/EXI/EXI_DeviceAllTheFishSP2Test.h
   HW/EXI/EXI_DeviceBaseboard.cpp

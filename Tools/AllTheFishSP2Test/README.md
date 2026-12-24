@@ -42,6 +42,52 @@ AllTheFish hardware and no ESP32 model involved.
   `result.json` with the status, the coverage and the SHA-256 of the guest and the Dolphin
   binary, and exits 0 for pass, 1 for fail and 2 for no verdict.
 
+## P4: the QEMU bridge
+
+`Source/Core/Core/HW/EXI/EXI_DeviceAllTheFishQemuBridge.{h,cpp}` adds the EXI device type
+`AllTheFishQemuBridge` (value 16), selected only through `Dolphin.Core.SerialPort2=16`. It
+carries the guest's SP2 traffic to qemu_esp32's `esp32s3.exi-host` (patch 0047), where the
+real ESP-IDF firmware runs as an emulated ESP32-S3 GP-SPI slave. This follows AllTheFish's
+`docs/engineering/sp2-p4-bridge-contract.md`.
+
+- **Mapping.** Select sends `sel`. Every immediate or DMA byte sends `clk HZ HEX`, and the
+  slave's bytes come back in their place. Deselect sends `desel`, then `int`. One chip select
+  is one ESP32 transaction.
+- **Configuration** (environment):
+  - `ATF_SP2_BRIDGE`: the exi-host chardev's Unix socket;
+  - `ATF_SP2_HZ`: the clock; default 27 MHz, and no timing is claimed;
+  - `ATF_SP2_TRACE`: the JSON-lines trace. Per session it records the operations, QEMU's armed
+    flag, the first 8 bytes each way, the bits at deselect, QEMU's virtual times and INT's
+    level afterwards.
+- **Protocol knowledge.** None, except one test hook: a session that starts with `0xE0` (the
+  guest's report header) is also written to the trace as the verdict.
+- **Failures.** If QEMU doesn't answer within 10 s, or there is no socket, the guest reads 0xFF,
+  as from an unarmed slave, and the error is traced.
+- **Platforms.** Unix sockets only.
+
+**The P4 guest** is `make -C guest p4`, giving `sp2test-p4.dol`, built with `-DATF_P4`:
+- the same reads as the P3 guest: by DMA and by immediates, with two declines;
+- requests retried while the slave is between transactions, with a 100 µs pause and within
+  2 s;
+- seq checked as the firmware counts it: up by at least 1 and at most the sessions since;
+- no mock-only writes or short session.
+
+**A run.** Boot qemu_esp32's `firmware/exi-slave` (protocol v2) with
+`-chardev socket,id=exi,path=SOCK,server=on,wait=off -device esp32s3.exi-host,chardev=exi,spi=2,int-pin=14 -icount shift=2,sleep=off`.
+Wait for `exi-slave: ready, protocol v2`. Then start `dolphin-emu-nogui` with
+`-C Dolphin.Core.SerialPort2=16`, `ATF_SP2_BRIDGE=SOCK` and the P4 guest.
+
+**Local results**, 2026-12-24:
+- three runs: PASS with 193 guest checks each. The firmware reported 12 of 12 full-length reads
+  and 2 declines at 64 bits; there were no bridge errors.
+- Between 688 and 969 sessions found the slave between transactions. That count varies,
+  because Dolphin and QEMU share no clock; the results do not.
+- A guest expecting the wrong payload fails at its payload check. With no QEMU behind the
+  bridge, the guest fails.
+
+The run is a pass only for the emulated chain: this firmware, this ESP32-S3 model and
+Dolphin's EXI. It is not a claim about a console, a board or timing.
+
 ## Why the guest polls
 
 Dolphin drives channel 2's EXI interrupt from SP1, channel 0 device 2

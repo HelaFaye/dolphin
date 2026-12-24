@@ -8,6 +8,7 @@
 #include "Common/CommonTypes.h"
 #include "Core/HW/EXI/EXI_DeviceAD16.h"
 #include "Core/HW/EXI/EXI_DeviceAGP.h"
+#include "Core/HW/EXI/EXI_DeviceAllTheFishQemuBridge.h"
 #include "Core/HW/EXI/EXI_DeviceAllTheFishSP2Test.h"
 #include "Core/HW/EXI/EXI_DeviceBaseboard.h"
 #include "Core/HW/EXI/EXI_DeviceDummy.h"
@@ -184,6 +185,10 @@ std::unique_ptr<IEXIDevice> EXIDevice_Create(Core::System& system, const EXIDevi
 
   case EXIDeviceType::AllTheFishSP2Test:
     result = std::make_unique<CEXIAllTheFishSP2Test>(system);
+    break;
+
+  case EXIDeviceType::AllTheFishQemuBridge:
+    result = std::make_unique<CEXIAllTheFishQemuBridge>(system);
     break;
 
   case EXIDeviceType::None:

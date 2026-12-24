@@ -43,6 +43,8 @@ enum class EXIDeviceType : int
   EthernetIPC,
   // HelaFaye fork only: deterministic AllTheFish SP2 conformance mock (test use)
   AllTheFishSP2Test,
+  // HelaFaye fork only: AllTheFish SP2 bridge to qemu_esp32's exi-host (test use)
+  AllTheFishQemuBridge,
   None = 0xFF
 };
 
@@ -89,7 +91,7 @@ std::unique_ptr<IEXIDevice> EXIDevice_Create(Core::System& system, EXIDeviceType
 
 template <>
 struct fmt::formatter<ExpansionInterface::EXIDeviceType>
-    : EnumFormatter<ExpansionInterface::EXIDeviceType::AllTheFishSP2Test>
+    : EnumFormatter<ExpansionInterface::EXIDeviceType::AllTheFishQemuBridge>
 {
   static constexpr array_type names = {
       _trans("Dummy"),
@@ -109,6 +111,7 @@ struct fmt::formatter<ExpansionInterface::EXIDeviceType>
       _trans("Modem Adapter (tapserver)"),
       _trans("Broadband Adapter (IPC)"),
       _trans("AllTheFish SP2 Test Mock"),
+      _trans("AllTheFish SP2 QEMU Bridge"),
   };
 
   constexpr formatter() : EnumFormatter(names) {}
