@@ -217,3 +217,10 @@ or more late reads as an unplug.
 Why that happens in emulation, and only under Dolphin's load, is not established. The
 hypothesis is QEMU's scheduling of the two emulated cores. Until it is fixed, a P4 run, the
 existing one included, can lose a console line and fail a cross-check.
+
+**With qemu_esp32's UART-report fixture** (`3492d3d`, reports on UART0), 40 P4 runs:
+- no firmware report was lost in any;
+- runs 1–20 used the old trace polling: 19 passed, and 1 crashed reading a line mid-write;
+- runs 21–40 used the fixed polling (`0a7a2d6`): 20 of 20 passed.
+
+`0a7a2d6`'s commit message says "40/40 after the change"; the right figure is 20 of 20.
