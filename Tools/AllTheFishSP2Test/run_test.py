@@ -63,6 +63,8 @@ def coverage(events):
         "writes_declined": sum(1 for e in sessions if e.get("kind") == "write" and e.get("declined")),
         "write_status_receiving": all(e["status"][6:8] == "03" for e in sessions if e.get("kind") == "write"),
         "short_sessions": sum(1 for e in status if e.get("ignored") == "length"),
+        "short_reads": sum(1 for e in ready if e.get("taken") is False),
+        "refused_requests": sum(1 for e in status if e.get("ignored") == "request"),
     }
 
 
@@ -80,7 +82,10 @@ def required(cov):
         ("every payload in the same select as its ready status",
          cov["payloads_taken"] > 0 and cov["payloads_in_status_select"] == cov["payloads_taken"]),
         ("ready payloads declined and carried again", cov["payloads_declined"] == 2),
-        ("matching and differing writes, of 1 and 2 sectors", cov["write_payloads"] == [True, False, True, True]),
+        ("matching and differing writes, of 1 and 2 sectors, and one cut short",
+         cov["write_payloads"] == [True, False, True, True, False, True]),
+        ("a read clocked halfway not taken, then carried again", cov["short_reads"] == 1),
+        ("a request for too many sectors refused", cov["refused_requests"] == 1),
         ("a write declined and carried again, every write session in state 3",
          cov["writes_declined"] == 1 and cov["write_status_receiving"]),
         ("a short session ignored", cov["short_sessions"] == 1),

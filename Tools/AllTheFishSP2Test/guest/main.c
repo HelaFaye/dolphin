@@ -27,11 +27,15 @@
 #define OP_READ 0x10
 #define OP_WRITE 0x20
 #define OP_REPORT 0xE0
+#define OP_RESET_HOOK 0xE1  // ATF_P4 test hook: the runner resets the ESP32 when it sees it
 #define STATE_IDLE 0
 #define STATE_PREPARING 1
 #define STATE_READY 2
 #define STATE_RECEIVING 3
 #define READY_AFTER_POLLS 3
+#define DEVICE_MAX_SECTORS 2
+#define DECLINE 1  // deselect after the 8 status bytes
+#define SHORT 2    // deselect after the status and half the payload
 #ifdef ATF_P4
 // The firmware in QEMU needs host time to re-arm between transactions (Dolphin and QEMU share
 // no clock), so a session it misses is retried after a pause, within wider bounds
@@ -215,6 +219,13 @@ static void read_v2(u32 lba, u8 count, int how, u32 chunk, int decline)
     }
     if (decline && !declined)
     {
+      if (decline == SHORT)
+      {
+        // half the payload, then CS high: not taken, so carried again next time
+        DCInvalidateRange(dma_buf, n / 2);
+        EXI_Dma(CH, dma_buf, n / 2, EXI_READ, NULL);
+        EXI_Sync(CH);
+      }
       deselect_dev();  // the device must carry the payload again next time
       declined = 1;
       continue;
@@ -293,6 +304,15 @@ static u8 write_v2(u32 lba, u8 count, int corrupt, int decline)
       CHECK(st[3] == STATE_RECEIVING);
       break;
     }
+    if (decline == SHORT)
+    {
+      // half the payload, then CS high: the device must report the write mismatched
+      EXI_Dma(CH, dma_buf, n / 2, EXI_WRITE, NULL);
+      EXI_Sync(CH);
+      deselect_dev();
+      sent = 1;
+      break;
+    }
     if (decline && !declined)
     {
       deselect_dev();  // the device must keep the write armed
@@ -305,11 +325,70 @@ static u8 write_v2(u32 lba, u8 count, int corrupt, int decline)
     sent = 1;
   }
   CHECK(sent);
-  CHECK(declined == (decline ? 1u : 0u));
+  CHECK(declined == (decline == DECLINE ? 1u : 0u));
   session_answered(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
   CHECK(answered(st) && st[3] == STATE_IDLE);
   return st[4];
 }
+
+// A request the device must refuse (more sectors than it takes): the status stays idle and
+// never becomes preparing; a host waiting for ready gives up after its bound, not forever
+static void read_refused(u32 lba)
+{
+  u8 st[8];
+  session_answered(OP_READ, DEVICE_MAX_SECTORS + 1, lba, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st) && st[3] == STATE_IDLE);
+  u32 idle = 0;
+  for (u32 k = 0; k < 2 * READY_AFTER_POLLS + 2; k++)
+  {
+    session_answered(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+    if (answered(st) && st[3] == STATE_IDLE)
+      idle++;
+  }
+  CHECK(idle == 2 * READY_AFTER_POLLS + 2);
+}
+
+#ifdef ATF_P4
+// The ESP32 resets with a read pending: the P4 runner resets QEMU once the bridge traces the
+// OP_RESET_HOOK header. The slave goes silent (0xFF), then answers again idle, with seq 0 and
+// no write result; the abandoned read is gone, and a new one works.
+#define RESET_SETTLE_MS 2000
+#define RECOVERY_TIMEOUT_MS 20000
+static void reset_recovery(void)
+{
+  u8 st[8];
+  session_answered(OP_READ, 1, 777, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st) && st[3] == STATE_IDLE);
+  session_answered(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st) && st[3] == STATE_PREPARING);
+  session_answered(OP_RESET_HOOK, 0, 0, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st));
+  u64 start = gettime();
+  while (diff_msec(start, gettime()) < RESET_SETTLE_MS)
+    ;
+  seq_known = 0;  // a reset device starts counting again
+  u32 silent = 0;
+  int back = 0;
+  start = gettime();
+  while (diff_msec(start, gettime()) < RECOVERY_TIMEOUT_MS)
+  {
+    session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+    if (answered(st))
+    {
+      back = 1;
+      break;
+    }
+    silent++;
+    udelay(1000);
+  }
+  // The reset is shown by the status, not by silence: the device may be back before the
+  // settle ends. The read left preparing is gone: idle, seq 0, no write result.
+  (void)silent;
+  CHECK(back);
+  CHECK(st[2] == 0 && st[3] == STATE_IDLE && st[4] == 0);
+  read_v2(777, 1, BY_DMA, 512, 0);
+}
+#endif
 
 int main(void)
 {
@@ -338,13 +417,13 @@ int main(void)
   read_v2(1851, 1, BY_DMA, 512, 0);
   read_v2(7, 2, BY_DMA, 256, 0);
   read_v2(42, 1, BY_IMM, 0, 0);
-  read_v2(77, 2, BY_DMA, 512, 1);
+  read_v2(77, 2, BY_DMA, 512, DECLINE);
 
   // Writes: the device checks the payload against the pattern; one corrupted, one declined
   // once first, one of 2 sectors
   CHECK(write_v2(99, 1, 0, 0) == 1);
   CHECK(write_v2(100, 1, 1, 0) == 2);
-  CHECK(write_v2(101, 1, 0, 1) == 1);
+  CHECK(write_v2(101, 1, 0, DECLINE) == 1);
   CHECK(write_v2(102, 2, 0, 0) == 1);
 
 #ifndef ATF_P4
@@ -358,9 +437,22 @@ int main(void)
 
 #endif
 
+  // Short transfers: a read taken halfway is carried again; a write cut short is mismatched
+  read_v2(55, 2, BY_DMA, 512, SHORT);
+  CHECK(write_v2(103, 2, 0, SHORT) == 2);
+  CHECK(write_v2(104, 1, 0, 0) == 1);  // and the next write is fine
+
+  // A refused request: the host's wait for ready is bounded
+  read_refused(66);
+
+#ifdef ATF_P4
+  // A reset with a read pending, and recovery
+  reset_recovery();
+#endif
+
   // Repeated transactions
   for (u32 k = 0; k < 8; k++)
-    read_v2(1000 + k * 13, 1 + (k & 1), BY_DMA, 512, k == 5);
+    read_v2(1000 + k * 13, 1 + (k & 1), BY_DMA, 512, k == 5 ? DECLINE : 0);
 
   // The verdict, as a report header: count 0 = pass, LBA = checks, pad = first failing line
   // (ATF_P4: the firmware ignores it; the QEMU bridge records it as the verdict)

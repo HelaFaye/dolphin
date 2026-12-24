@@ -174,3 +174,43 @@ write cross-checks, and `test_run_p4.py` adds five write faults (17 tests in all
 Local, 2026-12-24:
 - P3: PASS, 228 checks; the negative guest fails.
 - P4 against `exi-slave-3`, built with ESP-IDF v6.1.1: 3 of 3 PASS, 226 checks, every cross-check.
+
+## Failure paths (2026-12-24, local; not yet in AllTheFish CI)
+
+New scenarios, with the mock (P3) and the firmware (P4):
+- **Short transfers.** A read clocked halfway (status plus half the payload, then CS high) is
+  kept ready and taken in full later. A write cut short is reported mismatched, and the next
+  write is fine.
+- **A refused request.** A read of 3 sectors, over the maximum, leaves the status idle. The
+  guest's wait for ready ends at its bound.
+- **A reset with a read pending** (P4 only). The guest sends the test-hook header `0xE1`, and
+  `run_p4.py` resets the ESP32 through QEMU's monitor (`system_reset`) once the bridge traces
+  it. The guest must then see the device idle with seq 0 and no write result, and a fresh read
+  must work. Silence before that isn't required: the device may be back before the guest's
+  2 s settle ends.
+
+The runner's cross-checks (25 unit tests) add:
+- short reads at the bits clocked;
+- every matched write at full length, every short write mismatched;
+- the refused request ignored exactly once;
+- the reset: two boots, seq 0 after, the pending read abandoned and never delivered.
+
+The trace reader now leaves a partly written last line for the next read. The new 50 ms
+polling for the reset hook had exposed a crash on such a line.
+
+**Local results:**
+- P3: PASS, 271 checks.
+- P4: 19 of 20 runs passed every guest check, and the other's guest also passed. 2 of the 20
+  failed a cross-check: in each, one of the firmware's console lines was missing. A diagnostic
+  build that counts failed `printf`s showed one `printf` failing (`EIO`) exactly where a line
+  went missing.
+
+**The cause:** ESP-IDF's USB-Serial-JTAG console drops all output while its connection
+monitor thinks no host is attached. The monitor decides that when at least 4 FreeRTOS ticks
+pass with no SOF. `SysTickIsrHandler` in `freertos/port_systick.c` runs late ticks back to
+back, and only the first can see a fresh SOF. So a core whose tick interrupt is serviced 4 ms
+or more late reads as an unplug.
+
+Why that happens in emulation, and only under Dolphin's load, is not established. The
+hypothesis is QEMU's scheduling of the two emulated cores. Until it is fixed, a P4 run, the
+existing one included, can lose a console line and fail a cross-check.
