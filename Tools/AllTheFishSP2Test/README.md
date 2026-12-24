@@ -72,7 +72,35 @@ real ESP-IDF firmware runs as an emulated ESP32-S3 GP-SPI slave. This follows Al
 - seq checked as the firmware counts it: up by at least 1 and at most the sessions since;
 - no mock-only writes or short session.
 
-**A run.** Boot qemu_esp32's `firmware/exi-slave` (protocol v2) with
+**The runner** is `run_p4.py`. It starts QEMU with the firmware and waits for the ready line,
+then starts Dolphin with the bridge and the P4 guest. Once the verdict reaches the trace, it
+stops both and checks the two sides against each other, not only the guest's word:
+- the bridge traced no errors;
+- every armed session got `A7 F1`, and QEMU took every byte;
+- seq goes up by 1 per completed transaction;
+- the firmware's reported reads are the guest's requests, by LBA and count, in order, and at
+  full length;
+- each payload was taken in a ready session of its size;
+- the declines match;
+- no header was ignored except the report.
+
+It writes `result.json` with the verdict, the checks, counts and input hashes, and keeps the
+trace and the consoles. Exit status: 0 pass, 1 fail, 2 no verdict.
+
+```
+python3 run_p4.py --dolphin dolphin-emu-nogui --dol guest/sp2test-p4.dol \
+    --qemu qemu-system-xtensa --qemu-bios BIOSDIR --flash exi-slave/flash.bin --out results/
+```
+
+`test_run_p4.py` runs 12 unit tests of the cross-checks on synthetic traces. Each fault in them
+is one the guest need not see: a bridge error, wrong magic, bytes lost in QEMU, a seq skip,
+another LBA served, a missing read, a short read, a payload of the wrong size, an unseen
+decline, and another header ignored.
+
+Local results for the runner, 2026-12-24: 6 of 6 passes in about 4 s each. A wrong-payload
+guest gives FAIL (exit 1); blank flash, so no firmware, gives NO_VERDICT (exit 2).
+
+**A run by hand.** Boot qemu_esp32's `firmware/exi-slave` (protocol v2) with
 `-chardev socket,id=exi,path=SOCK,server=on,wait=off -device esp32s3.exi-host,chardev=exi,spi=2,int-pin=14 -icount shift=2,sleep=off`.
 Wait for `exi-slave: ready, protocol v2`. Then start `dolphin-emu-nogui` with
 `-C Dolphin.Core.SerialPort2=16`, `ATF_SP2_BRIDGE=SOCK` and the P4 guest.
