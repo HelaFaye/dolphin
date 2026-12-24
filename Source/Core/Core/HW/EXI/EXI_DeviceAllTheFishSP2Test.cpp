@@ -83,7 +83,7 @@ void CEXIAllTheFishSP2Test::BeginSession()
   {
     m_session = Session::ReadyRead;
   }
-  else if (m_write_armed)
+  else if (m_state == STATE_RECEIVING)
   {
     m_session = Session::WriteIn;
     m_write_ok = true;
@@ -129,8 +129,13 @@ void CEXIAllTheFishSP2Test::EndSession()
   case Session::WriteIn:
     extra = ",\"kind\":\"write\"" + extra +
             fmt::format(",\"payload_lba\":{},\"payload_bytes\":{}", m_lba, payload);
+    if (bytes == kHeaderLength)
+    {
+      extra += ",\"declined\":true";  // still armed: carried in the next session
+      break;
+    }
     m_write_result = (m_write_ok && bytes == kHeaderLength + payload) ? 1 : 2;
-    m_write_armed = false;
+    m_state = STATE_IDLE;
     extra += fmt::format(",\"matched\":{}", m_write_result == 1 ? "true" : "false");
     break;
   case Session::Status:
@@ -162,7 +167,7 @@ void CEXIAllTheFishSP2Test::EndSession()
       }
       else
       {
-        m_write_armed = true;
+        m_state = STATE_RECEIVING;
       }
       break;
     case OP_REPORT:
@@ -257,7 +262,6 @@ void CEXIAllTheFishSP2Test::DoState(PointerWrap& p)
   p.Do(m_polls);
   p.Do(m_count);
   p.Do(m_lba);
-  p.Do(m_write_armed);
   p.Do(m_write_ok);
   p.Do(m_header_in);
   p.Do(m_header_out);

@@ -42,6 +42,24 @@ def good_chain():
         add(2, poll, 8 + count * 512)
         log.append("exi-slave: read lba %d x%d: %d bits out, armed 900 us after the header"
                    % (lba, count, count * 4096))
+    # Writes: one matched after a decline, one mismatched; the result shows in the next status
+    result = 0
+    for lba, count, ok, decline in ((99, 1, True, True), (100, 2, False, False)):
+        e.append(session(i, seq, 0, bytes([0x20, count]) + lba.to_bytes(4, "big") + b"\0\0", 8))
+        e[-1]["slave_first8"] = e[-1]["slave_first8"][:8] + "%02x" % result + e[-1]["slave_first8"][10:]
+        seq += 1
+        i += 1
+        if decline:
+            add(3, poll, 8)
+            log.append("exi-slave: write payload declined: 64 bits")
+        add(3, poll, 8 + count * 512)
+        result = 1 if ok else 2
+        log.append("exi-slave: write lba %d x%d: %d bits in, %s" % (lba, count, count * 4096,
+                   "matched" if ok else "mismatched (first at byte 100)"))
+        e.append(session(i, seq, 0, poll, 8))
+        e[-1]["slave_first8"] = e[-1]["slave_first8"][:8] + "%02x" % result + e[-1]["slave_first8"][10:]
+        seq += 1
+        i += 1
     add(0, bytes([0xE0, 0, 0, 0, 0, 193, 0, 0]), 8)
     log.append("exi-slave: header ignored: op e0, count 0, state 0")
     return e, "\n".join(log) + "\n"
@@ -107,6 +125,33 @@ class CrossCheck(unittest.TestCase):
         e, log = good_chain()
         log += "exi-slave: header ignored: op 10, count 1, state 1\n"
         self.assertIn("no header was ignored but the guest's report", failed(e, log))
+
+    def test_firmware_wrote_another_lba(self):
+        e, log = good_chain()
+        self.assertIn("the firmware's writes are the guest's requests, in order, at full length",
+                      failed(e, log.replace("write lba 100 ", "write lba 101 ")))
+
+    def test_write_short_in_firmware(self):
+        e, log = good_chain()
+        self.assertIn("the firmware's writes are the guest's requests, in order, at full length",
+                      failed(e, log.replace("x2: 8192 bits in", "x2: 4096 bits in")))
+
+    def test_write_payload_wrong_size(self):
+        e, log = good_chain()
+        w = [x for x in e if x["slave_first8"][6:8] == "03" and x["bytes"] > 8][1]
+        w["bytes"] -= 512
+        w["bits"] = w["bytes"] * 8
+        self.assertIn("each write payload went out in a receiving session of its size", failed(e, log))
+
+    def test_status_reports_another_result(self):
+        e, log = good_chain()
+        self.assertIn("each write result the firmware logged is the one its next status reported",
+                      failed(e, log.replace("bits in, matched", "bits in, mismatched (first at byte 3)")))
+
+    def test_write_decline_unseen(self):
+        e, log = good_chain()
+        self.assertIn("write declines match: 8-byte receiving sessions = the firmware's",
+                      failed(e, log.replace("exi-slave: write payload declined: 64 bits\n", "")))
 
     def test_report_unseen_is_fine(self):
         e, log = good_chain()

@@ -70,7 +70,9 @@ real ESP-IDF firmware runs as an emulated ESP32-S3 GP-SPI slave. This follows Al
 - requests retried while the slave is between transactions, with a 100 µs pause and within
   2 s;
 - seq checked as the firmware counts it: up by at least 1 and at most the sessions since;
-- no mock-only writes or short session.
+- writes by DMA, the same as P3: matching and corrupted, 1 and 2 sectors, and one declined
+  once first;
+- no mock-only short session.
 
 **The runner** is `run_p4.py`. It starts QEMU with the firmware and waits for the ready line,
 then starts Dolphin with the bridge and the P4 guest. Once the verdict reaches the trace, it
@@ -143,3 +145,32 @@ Tools/AllTheFishSP2Test/run_test.py --dolphin build/Binaries/dolphin-emu-nogui \
   emulated EXI channel 2, device 0, by polling, with these transfer types.
 - **It does not show** anything about the AllTheFish hardware or firmware: the mock stands in
   for both. Nor does it show real console EXI timing, or how Swiss or any game uses SP2.
+
+## Writes (2026-12-24)
+
+Protocol v2's writes now run against the mock (P3) and the real firmware (P4,
+qemu_esp32 `exi-slave-3`):
+- **The request** is `0x20` with count 1–2, from idle. It takes the state to 3 (receiving).
+- **The payload:** a host that reads state 3 clocks count × 512 bytes in the same select.
+- **Declining:** a host that deselects after 8 bytes declines, and the write stays armed.
+- **The result** is in status byte 4 of every later status: 1 if it matched the pattern, 2 if
+  it didn't or was short.
+
+The mock gains state 3 and write declines to match.
+
+The guest, in both builds, writes:
+- LBA 99, matching;
+- LBA 100, corrupted at byte 100;
+- LBA 101, declined once first;
+- LBA 102, 2 sectors.
+
+P3 requires that coverage, and that every write session shows state 3. `run_p4.py` adds four
+write cross-checks, and `test_run_p4.py` adds five write faults (17 tests in all):
+- the firmware's writes are the guest's requests, in order, at full length;
+- each payload went out in a receiving session of its size;
+- each logged result is the one the next status reported;
+- the write declines match on both sides.
+
+Local, 2026-12-24:
+- P3: PASS, 228 checks; the negative guest fails.
+- P4 against `exi-slave-3`, built with ESP-IDF v6.1.1: 3 of 3 PASS, 226 checks, every cross-check.

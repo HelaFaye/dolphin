@@ -37,8 +37,8 @@ import time
 
 BRIDGE_DEVICE = 16  # ExpansionInterface::EXIDeviceType::AllTheFishQemuBridge
 READY_LINE = "exi-slave: ready, protocol v2"
-STATE_IDLE, STATE_READY = 0, 2
-OP_READ, OP_REPORT = 0x10, 0xE0
+STATE_IDLE, STATE_READY, STATE_RECEIVING = 0, 2, 3
+OP_READ, OP_WRITE, OP_REPORT = 0x10, 0x20, 0xE0
 
 
 def sha256(path):
@@ -126,12 +126,47 @@ def cross_check(events, firmware_log):
     fw_declines = len(re.findall(r"exi-slave: ready payload declined: 64 bits", firmware_log))
     checks.append(("declines match: 8-byte ready sessions = the firmware's 64-bit declines",
                    declined == fw_declines and declined > 0, "bridge %d, firmware %d" % (declined, fw_declines)))
+    # Writes: requests (idle status, op 0x20), the sessions in state 3, and the result each
+    # later status reports in byte 4
+    w_requests, w_sizes, w_declined, w_results_seen = [], [], 0, []
+    expect_result = False
+    for e in armed:
+        host = bytes.fromhex(e["host_first8"])
+        state = int(e["slave_first8"][6:8], 16)
+        if expect_result and state != STATE_RECEIVING:
+            w_results_seen.append(int(e["slave_first8"][8:10], 16))
+            expect_result = False
+        if state == STATE_IDLE and len(host) == 8 and host[0] == OP_WRITE:
+            w_requests.append((int.from_bytes(host[2:6], "big"), host[1]))
+        if state == STATE_RECEIVING:
+            if e["bytes"] == 8:
+                w_declined += 1
+            else:
+                w_sizes.append(e["bytes"] - 8)
+                expect_result = True
+    w_reported = [(int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+                  for m in re.finditer(r"exi-slave: write lba (\d+) x(\d+): (\d+) bits in, (matched|mismatched)",
+                                       firmware_log)]
+    checks.append(("the firmware's writes are the guest's requests, in order, at full length",
+                   bool(w_requests) and [(l, c) for l, c, _, _ in w_reported] == w_requests
+                   and all(b == c * 4096 for _, c, b, _ in w_reported),
+                   "firmware %d, requests %d" % (len(w_reported), len(w_requests))))
+    checks.append(("each write payload went out in a receiving session of its size",
+                   w_sizes == [c * 512 for _, c in w_requests], "sizes %s" % w_sizes))
+    checks.append(("each write result the firmware logged is the one its next status reported",
+                   w_results_seen == [1 if r == "matched" else 2 for _, _, _, r in w_reported],
+                   "status %s, firmware %s" % (w_results_seen, [r for _, _, _, r in w_reported])))
+    fw_w_declines = len(re.findall(r"exi-slave: write payload declined: 64 bits", firmware_log))
+    checks.append(("write declines match: 8-byte receiving sessions = the firmware's",
+                   w_declined == fw_w_declines and w_declined > 0,
+                   "bridge %d, firmware %d" % (w_declined, fw_w_declines)))
     ignored = re.findall(r"exi-slave: header ignored: (.*)", firmware_log)
     # The report goes in one unretried session, so the firmware may or may not have seen it
     checks.append(("no header was ignored but the guest's report",
                    len(ignored) <= 1 and all(i.startswith("op e0") for i in ignored), str(ignored[:3])))
     counts = {"sessions": len(sessions), "armed": len(armed), "requests": len(requests),
-              "firmware_reads": len(reported), "declines": declined}
+              "firmware_reads": len(reported), "declines": declined,
+              "write_requests": len(w_requests), "firmware_writes": len(w_reported), "write_declines": w_declined}
     return checks, counts
 
 

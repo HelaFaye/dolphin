@@ -76,6 +76,7 @@ public:
     STATE_IDLE = 0,
     STATE_PREPARING = 1,
     STATE_READY = 2,
+    STATE_RECEIVING = 3,  // a write's payload is armed: the next session carries it
   };
 
   static u8 PatternByte(u32 lba, u32 index);
@@ -104,7 +105,6 @@ private:
   u32 m_polls = 0;
   u32 m_count = 0;
   u32 m_lba = 0;
-  bool m_write_armed = false;
   bool m_write_ok = true;
   std::vector<u8> m_header_in;
   std::vector<u8> m_header_out;

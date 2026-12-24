@@ -12,7 +12,7 @@
 // is the machine-readable result. Built with -DATF_P4 (sp2test-p4.dol) it runs against the real
 // ESP-IDF firmware in QEMU through the AllTheFish QEMU bridge: requests are retried while the
 // slave is between transactions, seq is checked as the firmware counts it, and the mock-only
-// write and short-session tests are left out.
+// short-session test is left out.
 
 #include <gccore.h>
 #include <ogc/exi.h>
@@ -30,6 +30,7 @@
 #define STATE_IDLE 0
 #define STATE_PREPARING 1
 #define STATE_READY 2
+#define STATE_RECEIVING 3
 #define READY_AFTER_POLLS 3
 #ifdef ATF_P4
 // The firmware in QEMU needs host time to re-arm between transactions (Dolphin and QEMU share
@@ -255,27 +256,60 @@ static void read_v2(u32 lba, u8 count, int how, u32 chunk, int decline)
   CHECK(answered(st) && st[3] == STATE_IDLE);
 }
 
-#ifndef ATF_P4
-// A write (mock only): the request, then one select with the status and the payload by DMA
-static u8 write_v2(u32 lba, int corrupt)
+// A write: the request, then the payload by DMA in the session whose status says receiving
+// (state 3), in that same select; optionally declined once first (deselect after the
+// status: the write stays armed). Returns the result the next status reports (byte 4).
+static u8 write_v2(u32 lba, u8 count, int corrupt, int decline)
 {
   u8 st[8];
-  session(OP_WRITE, 1, lba, 0, S44, EXI_READWRITE, st);
-  for (u32 i = 0; i < 512; i++)
+  const u32 n = count * 512;
+  session_answered(OP_WRITE, count, lba, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st) && st[3] == STATE_IDLE);
+  for (u32 i = 0; i < n; i++)
     dma_buf[i] = pattern(lba, i);
   if (corrupt)
     dma_buf[100] ^= 0x5A;
-  DCFlushRange(dma_buf, 512);
-  select_dev();
-  exchange(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
-  check_seq(st);
-  EXI_Dma(CH, dma_buf, 512, EXI_WRITE, NULL);
-  EXI_Sync(CH);
-  deselect_dev();
-  session(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+  DCFlushRange(dma_buf, n);
+
+  u32 declined = 0, sent = 0;
+  u64 start = gettime();
+  for (u32 tries = 0; tries < MAX_POLLS && !sent; tries++)
+  {
+    if (diff_msec(start, gettime()) > POLL_TIMEOUT_MS)
+      break;
+    select_dev();
+    exchange(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+    if (!answered(st))
+    {
+      deselect_dev();  // between transactions: try again
+      if (RETRY_PAUSE_US)
+        udelay(RETRY_PAUSE_US);
+      continue;
+    }
+    check_seq(st);
+    if (st[3] != STATE_RECEIVING)
+    {
+      deselect_dev();
+      CHECK(st[3] == STATE_RECEIVING);
+      break;
+    }
+    if (decline && !declined)
+    {
+      deselect_dev();  // the device must keep the write armed
+      declined = 1;
+      continue;
+    }
+    EXI_Dma(CH, dma_buf, n, EXI_WRITE, NULL);
+    EXI_Sync(CH);
+    deselect_dev();
+    sent = 1;
+  }
+  CHECK(sent);
+  CHECK(declined == (decline ? 1u : 0u));
+  session_answered(OP_POLL, 0, 0, 0, S44, EXI_READWRITE, st);
+  CHECK(answered(st) && st[3] == STATE_IDLE);
   return st[4];
 }
-#endif
 
 int main(void)
 {
@@ -306,11 +340,12 @@ int main(void)
   read_v2(42, 1, BY_IMM, 0, 0);
   read_v2(77, 2, BY_DMA, 512, 1);
 
-#ifndef ATF_P4
-  // Writes (mock only): the mock checks the payload
-  CHECK(write_v2(99, 0) == 1);
-  CHECK(write_v2(100, 1) == 2);
-#endif
+  // Writes: the device checks the payload against the pattern; one corrupted, one declined
+  // once first, one of 2 sectors
+  CHECK(write_v2(99, 1, 0, 0) == 1);
+  CHECK(write_v2(100, 1, 1, 0) == 2);
+  CHECK(write_v2(101, 1, 0, 1) == 1);
+  CHECK(write_v2(102, 2, 0, 0) == 1);
 
 #ifndef ATF_P4
   // A short session is ignored, but still counted (check_seq on the next status)
