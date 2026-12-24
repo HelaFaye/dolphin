@@ -47,15 +47,23 @@ def sha256(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def read_jsonl(path):
+def read_jsonl(path, strict=True):
     """The trace's complete lines. While the bridge is writing, the last line may be only
-    partly written: a line without its newline is left for the next read."""
+    partly written: a line without its newline is left for the next read. strict=False, for
+    polling while the bridge still writes, also skips a line that does not parse (seen once,
+    2026-12-24, on a trace that was valid when read again); the final read, once both
+    emulators have exited, is strict, so a corrupt trace still fails the run."""
     out = []
     if os.path.exists(path):
         with open(path) as f:
             for line in f:
-                if line.endswith("\n") and line.strip():
+                if not (line.endswith("\n") and line.strip()):
+                    continue
+                try:
                     out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    if strict:
+                        raise
     return out
 
 
@@ -293,7 +301,7 @@ def main(argv=None):
             reset = {"done": False}
 
             def progress():
-                events = read_jsonl(trace)
+                events = read_jsonl(trace, strict=False)
                 if not reset["done"] and any(e.get("event") == "session" and e.get("armed")
                                              and e.get("host_first8", "")[:2] == "%02x" % OP_RESET_HOOK
                                              for e in events):
@@ -304,7 +312,7 @@ def main(argv=None):
 
             got = wait_for(progress, a.timeout, step=0.05)
             reset_done = reset["done"]
-            results = [e for e in read_jsonl(trace) if e.get("event") == "result"]
+            results = [e for e in read_jsonl(trace, strict=False) if e.get("event") == "result"]
             verdict = results[-1] if results else None
             stage = "done" if got else "timeout"
             time.sleep(0.5)  # let the firmware print its last report

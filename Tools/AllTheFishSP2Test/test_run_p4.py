@@ -239,6 +239,18 @@ class CrossCheck(unittest.TestCase):
 
 
 class TraceReading(unittest.TestCase):
+    def test_polling_skips_a_bad_line_but_the_final_read_fails_on_it(self):
+        import json
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write('{"event":"attach"}\n23,"x":1}\n{"event":"result"}\n')
+        try:
+            self.assertEqual(run_p4.read_jsonl(f.name, strict=False), [{"event": "attach"}, {"event": "result"}])
+            with self.assertRaises(json.JSONDecodeError):
+                run_p4.read_jsonl(f.name)
+        finally:
+            os.unlink(f.name)
+
     def test_a_partly_written_last_line_is_left_for_later(self):
         import tempfile
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
